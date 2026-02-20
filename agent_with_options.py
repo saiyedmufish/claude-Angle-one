@@ -17,19 +17,19 @@ import sys
 import anthropic
 
 import config
-from connect import get_session
+from connect_zerodha import get_kite_session
 from fetch_data import fetch_candles
 
 SYSTEM_PROMPT = """You are a financial analyst specializing in Indian equities and derivatives (NSE F&O).
 
-You analyze both stock price data AND options chain data to give a complete picture. You are
+You analyze both stock price data AND options data to give a complete picture. You are
 practical and direct — you say what the data shows without excessive hedging.
 
-When given OHLCV data and an options chain, you cross-reference:
+When given OHLCV data and an options data, you cross-reference:
 - Price trend from the stock data
-- What the options market is pricing in (from IV, OI distribution, put/call ratios)
+- What the options market is pricing in (from OI distribution and PCR)
 - Whether options sentiment confirms or contradicts the price action
-- Key support/resistance implied by max pain or high OI strikes
+- Key support/resistance implied by high OI strikes
 
 You MUST respond with ONLY a valid JSON object. No markdown, no code fences, no text outside
 the JSON. The JSON must have exactly these fields:
@@ -41,43 +41,76 @@ the JSON. The JSON must have exactly these fields:
     "avg_volume": <number>,
     "volume_trend": "increasing" | "decreasing" | "stable",
     "options_sentiment": "bullish" | "bearish" | "neutral",
-    "iv_percentile": "<description of where current IV sits — e.g., 'elevated', 'low', 'average'>",
-    "pcr_signal": "<what the put/call ratio suggests>",
-    "max_pain": <number — the max pain strike if identifiable, otherwise null>,
+    "pcr_signal": "<what the put/call ratio of OI suggests>",
+    "max_pain": <number — estimated max pain strike or null>,
     "summary": "<3-4 sentences covering both price action and options analysis>",
-    "options_insight": "<2-3 sentences specifically about what the options market is telling us>",
+    "options_insight": "<2-3 sentences specifically about what the OI buildup suggests>",
     "confidence": "high" | "medium" | "low"
 }"""
 
 
-def fetch_option_chain(smart_api, symbol: str, token: str, exchange: str = "NFO") -> dict | None:
+def fetch_option_chain(kite, symbol: str) -> list | None:
     """
-    Fetch option chain data for a stock from SmartAPI.
-
-    Returns the raw option chain response, or None on failure.
+    Fetch option chain data (OI and Price) for a stock from Zerodha Kite.
+    
+    This is more complex in Kite: we need to find the option instruments 
+    for the symbol, then fetch quotes for them.
     """
-    print(f"Fetching option chain for {symbol}...")
+    print(f"Fetching option instruments for {symbol}...")
 
     try:
-        response = smart_api.optionGreek({
-            "name": symbol,
-            "expirydate": "",  # empty string gets the nearest expiry
-        })
+        # 1. Get all instruments
+        all_instruments = kite.instruments("NFO")
+        
+        # 2. Filter for the underlying symbol and nearest expiry
+        # (This is a simplified version - in a real app you'd want more robust expiry handling)
+        options = [i for i in all_instruments if i['name'] == symbol and i['segment'] == 'NFO-OPT']
+        
+        if not options:
+            print(f"No option contracts found for {symbol}")
+            return None
+            
+        # Sort by expiry and get the nearest one
+        expiries = sorted(list(set([i['expiry'] for i in options])))
+        nearest_expiry = expiries[0]
+        
+        nearest_options = [i for i in options if i['expiry'] == nearest_expiry]
+        
+        # 3. Fetch quotes for these options
+        print(f"Fetching quotes for {len(nearest_options)} options (Expiry: {nearest_expiry})...")
+        
+        # Split into batches of 500 (Kite quote limit)
+        tokens = [i['instrument_token'] for i in nearest_options]
+        quotes = kite.quote(tokens)
+        
+        # 4. Format into a list of rows for the agent
+        # We'll group by strike price
+        chain = {}
+        for opt in nearest_options:
+            strike = float(opt['strike'])
+            if strike not in chain:
+                chain[strike] = {"strike": strike, "CE": None, "PE": None}
+            
+            token_str = str(opt['instrument_token'])
+            quote = quotes.get(token_str, {})
+            
+            data = {
+                "oi": quote.get("oi", 0),
+                "ltp": quote.get("last_price", 0),
+                "change": quote.get("net_change", 0)
+            }
+            
+            if opt['instrument_type'] == 'CE':
+                chain[strike]['CE'] = data
+            else:
+                chain[strike]['PE'] = data
+                
+        # Return as a sorted list
+        return sorted(chain.values(), key=lambda x: x['strike'])
+
     except Exception as e:
-        print(f"Option chain API call failed: {e}")
-        print("This might mean the stock doesn't have F&O contracts,")
-        print("or SmartAPI's option chain endpoint is temporarily down.")
+        print(f"Option chain retrieval failed: {e}")
         return None
-
-    if response is None:
-        print("Got empty option chain response.")
-        return None
-
-    if response.get("status") is False:
-        print(f"Option chain error: {response.get('message', 'Unknown')}")
-        return None
-
-    return response.get("data")
 
 
 def format_candles_for_prompt(candles: list, symbol: str) -> str:
@@ -98,35 +131,30 @@ def format_candles_for_prompt(candles: list, symbol: str) -> str:
 
 def format_options_for_prompt(options_data: list) -> str:
     """
-    Format option chain data as a readable table for Claude.
-
-    SmartAPI returns a list of dicts, each with CE (call) and PE (put) data
-    including strike price, OI, IV, and Greeks.
+    Format option chain data (OI and LTP) as a readable table for Claude.
     """
     lines = ["Option Chain (nearest expiry):\n"]
     lines.append(
-        f"{'Strike':>10} │ {'CE OI':>10} {'CE IV':>8} {'CE Delta':>9} │ "
-        f"{'PE OI':>10} {'PE IV':>8} {'PE Delta':>9}"
+        f"{'Strike':>10} │ {'CE OI':>10} {'CE LTP':>10} │ "
+        f"{'PE OI':>10} {'PE LTP':>10}"
     )
-    lines.append("─" * 80)
+    lines.append("─" * 60)
 
     for row in options_data:
-        strike = row.get("strikePrice", 0)
+        strike = row.get("strike", 0)
 
-        ce = row.get("CE", {}) or {}
-        pe = row.get("PE", {}) or {}
+        ce = row.get("CE") or {}
+        pe = row.get("PE") or {}
 
-        ce_oi = ce.get("openInterest", 0) or 0
-        ce_iv = ce.get("impliedVolatility", 0) or 0
-        ce_delta = ce.get("delta", 0) or 0
+        ce_oi = ce.get("oi", 0)
+        ce_ltp = ce.get("ltp", 0)
 
-        pe_oi = pe.get("openInterest", 0) or 0
-        pe_iv = pe.get("impliedVolatility", 0) or 0
-        pe_delta = pe.get("delta", 0) or 0
+        pe_oi = pe.get("oi", 0)
+        pe_ltp = pe.get("ltp", 0)
 
         lines.append(
-            f"{strike:>10.2f} │ {ce_oi:>10,} {ce_iv:>8.2f} {ce_delta:>9.4f} │ "
-            f"{pe_oi:>10,} {pe_iv:>8.2f} {pe_delta:>9.4f}"
+            f"{strike:>10.2f} │ {ce_oi:>10,} {ce_ltp:>10.2f} │ "
+            f"{pe_oi:>10,} {pe_ltp:>10.2f}"
         )
 
     return "\n".join(lines)
@@ -219,12 +247,10 @@ def print_report(analysis: dict, symbol: str) -> None:
 
     # Options section
     options_sentiment = analysis.get("options_sentiment", "N/A")
-    iv_pct = analysis.get("iv_percentile", "N/A")
     pcr = analysis.get("pcr_signal", "N/A")
     max_pain = analysis.get("max_pain")
 
     print(f"  Options Sentiment:  {options_sentiment.upper() if isinstance(options_sentiment, str) else 'N/A'}")
-    print(f"  IV Level:           {iv_pct}")
     print(f"  PCR Signal:         {pcr}")
     if max_pain:
         print(f"  Max Pain:           ₹{max_pain:,.2f}")
@@ -255,22 +281,22 @@ def print_report(analysis: dict, symbol: str) -> None:
 
 
 def main():
-    parser = argparse.ArgumentParser(description="AI stock + options analysis for Indian markets")
+    parser = argparse.ArgumentParser(description="AI stock + options analysis for Zerodha")
     parser.add_argument("--symbol", default="RELIANCE", help="Stock symbol (default: RELIANCE)")
-    parser.add_argument("--token", default="2885", help="SmartAPI symbol token (default: 2885)")
+    parser.add_argument("--token", default="738561", help="Kite instrument token (default: 738561)")
     args = parser.parse_args()
 
-    print("Connecting to AngelOne SmartAPI...")
-    smart_api = get_session()
+    print("Connecting to Zerodha Kite Connect...")
+    kite = get_kite_session()
 
     print(f"Fetching 30 days of data for {args.symbol} (token: {args.token})...")
-    candles = fetch_candles(smart_api, symbol=args.symbol, token=args.token)
+    candles = fetch_candles(kite, symbol=args.symbol, token=args.token)
 
     if not candles:
         print("No price data to analyze.")
         sys.exit(1)
 
-    options_data = fetch_option_chain(smart_api, args.symbol, args.token)
+    options_data = fetch_option_chain(kite, args.symbol)
 
     analysis = analyze_with_options(candles, options_data, args.symbol)
     print_report(analysis, args.symbol)

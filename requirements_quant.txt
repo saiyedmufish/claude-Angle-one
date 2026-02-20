@@ -1,0 +1,10 @@
+# Quantitative Research & ML Pipeline Requirements
+py_vollib_vectorized
+yfinance
+torch
+pandas
+numpy
+scipy
+plotly
+beautifulsoup4
+textblob

@@ -14,27 +14,26 @@ import sys
 from datetime import datetime, timedelta
 from typing import Optional
 
-from connect import get_session
+from connect_zerodha import get_kite_session
 
 
 def fetch_candles(
-    smart_api,
+    kite,
     symbol: str = "RELIANCE",
-    token: str = "2885",
+    token: str = "738561",  # Zerodha token for RELIANCE
     exchange: str = "NSE",
-    interval: str = "ONE_DAY",
+    interval: str = "day",
     days: int = 30,
 ) -> Optional[list]:
     """
-    Fetch historical candle data for a stock.
+    Fetch historical candle data for a stock from Zerodha Kite.
 
     Args:
-        smart_api: Authenticated SmartConnect session
+        kite: Authenticated KiteConnect session
         symbol: Stock symbol (e.g., "RELIANCE")
-        token: SmartAPI symbol token (e.g., "2885")
+        token: Kite instrument token (e.g., "738561")
         exchange: Exchange — "NSE" or "BSE"
-        interval: Candle interval — "ONE_MINUTE", "FIVE_MINUTE", "FIFTEEN_MINUTE",
-                  "THIRTY_MINUTE", "ONE_HOUR", "ONE_DAY"
+        interval: Candle interval — "minute", "day", "3minute", "5minute", etc.
         days: Number of days of history to fetch
 
     Returns:
@@ -44,37 +43,40 @@ def fetch_candles(
     to_date = datetime.now()
     from_date = to_date - timedelta(days=days)
 
-    params = {
-        "exchange": exchange,
-        "symboltoken": token,
-        "interval": interval,
-        "fromdate": from_date.strftime("%Y-%m-%d 09:15"),
-        "todate": to_date.strftime("%Y-%m-%d 15:30"),
-    }
-
-    print(f"Fetching {days} days of daily data for {symbol}...")
+    print(f"Fetching {days} days of {interval} data for {symbol}...")
 
     try:
-        response = smart_api.getCandleData(params)
+        # Kite returns a list of dictionaries
+        data = kite.historical_data(
+            instrument_token=int(token),
+            from_date=from_date,
+            to_date=to_date,
+            interval=interval,
+        )
     except Exception as e:
-        print(f"API call failed: {e}")
+        print(f"Kite API call failed: {e}")
         return None
 
-    if response is None:
-        print("Got empty response from SmartAPI. Check your symbol token.")
-        return None
-
-    if response.get("status") is False:
-        print(f"API error: {response.get('message', 'Unknown error')}")
-        return None
-
-    candles = response.get("data")
-    if not candles:
-        print("No candle data returned. The symbol token might be wrong,")
+    if not data:
+        print("No candle data returned. The instrument token might be wrong,")
         print("or the market might be closed for the requested period.")
         return None
 
-    return candles
+    # Map Zerodha dict format back to list format for compatibility
+    # Zerodha format: {'date': datetime, 'open': ..., 'high': ..., 'low': ..., 'close': ..., 'volume': ...}
+    # Expected format: [timestamp_str, open, high, low, close, volume]
+    formatted_candles = []
+    for candle in data:
+        formatted_candles.append([
+            candle['date'].strftime("%Y-%m-%d %H:%M:%S"),
+            candle['open'],
+            candle['high'],
+            candle['low'],
+            candle['close'],
+            candle['volume']
+        ])
+
+    return formatted_candles
 
 
 def print_candles(candles: list, symbol: str) -> None:
@@ -104,14 +106,14 @@ def print_candles(candles: list, symbol: str) -> None:
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Fetch stock candle data from AngelOne")
+    parser = argparse.ArgumentParser(description="Fetch stock candle data from Zerodha Kite")
     parser.add_argument("--symbol", default="RELIANCE", help="Stock symbol (default: RELIANCE)")
-    parser.add_argument("--token", default="2885", help="SmartAPI symbol token (default: 2885)")
+    parser.add_argument("--token", default="738561", help="Kite instrument token (default: 738561)")
     parser.add_argument("--days", type=int, default=30, help="Days of history (default: 30)")
     args = parser.parse_args()
 
-    smart_api = get_session()
-    candles = fetch_candles(smart_api, symbol=args.symbol, token=args.token, days=args.days)
+    kite = get_kite_session()
+    candles = fetch_candles(kite, symbol=args.symbol, token=args.token, days=args.days)
 
     if candles:
         print_candles(candles, args.symbol)

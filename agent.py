@@ -17,7 +17,7 @@ import sys
 import anthropic
 
 import config
-from connect import get_session
+from connect_zerodha import get_kite_session
 from fetch_data import fetch_candles
 
 # --- Claude setup ---
@@ -163,14 +163,14 @@ def print_report(analysis: dict, symbol: str) -> None:
 def main():
     parser = argparse.ArgumentParser(description="AI-powered stock analysis for Indian markets")
     parser.add_argument("--symbol", default="RELIANCE", help="Stock symbol (default: RELIANCE)")
-    parser.add_argument("--token", default="2885", help="SmartAPI symbol token (default: 2885)")
+    parser.add_argument("--token", default="738561", help="Kite instrument token (default: 738561)")
     args = parser.parse_args()
 
-    print(f"Connecting to AngelOne SmartAPI...")
-    smart_api = get_session()
+    print(f"Connecting to Zerodha Kite Connect...")
+    kite = get_kite_session()
 
     print(f"Fetching 30 days of data for {args.symbol} (token: {args.token})...")
-    candles = fetch_candles(smart_api, symbol=args.symbol, token=args.token)
+    candles = fetch_candles(kite, symbol=args.symbol, token=args.token)
 
     if not candles:
         print("No data to analyze.")
